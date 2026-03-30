@@ -1,0 +1,285 @@
+---
+title: "Stroke Prediction Project"
+author: "Evan Bergin 24709799"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+
+library(tidyverse)
+library(caret)
+library(pROC)
+library(mice)
+library(randomForest)
+library(rpart)
+library(rpart.plot)
+library(rmda)
+```
+
+# 1. Goal of the Prediction Task
+
+The goal of this project is to build prediction models for **stroke risk** using demographic and clinical variables, and to compare model performance using several methods learned in the course.
+
+# 2. Dataset Upload and Mutation
+
+
+```{r load-data}
+data <- read.csv("healthcare-dataset-stroke-data.csv") %>%
+  select(-id) %>%
+  mutate(
+    gender         = factor(gender),
+    hypertension   = factor(hypertension),
+    heart_disease  = factor(heart_disease),
+    ever_married   = factor(ever_married),
+    work_type      = factor(work_type),
+    Residence_type = factor(Residence_type),
+    smoking_status = factor(smoking_status),
+    stroke         = factor(stroke, levels = c(0, 1)),
+    bmi            = as.numeric(bmi)
+  )
+
+cat("Raw dataset size:", nrow(data), "x", ncol(data), "\n")
+str(data)
+```
+
+# 3. Missing Values
+
+```{r missing}
+colSums(is.na(data))
+```
+
+The dataset contains **5110 observations**. The only variable with missing values is **bmi**, with **201 missing values**. We use **multiple imputation by chained equations (MICE)** to handle this.
+
+# 4. Train/Test Split
+
+We split **before** imputation so that test-set information cannot leak into the imputation model.
+
+```{r split}
+set.seed(24709799)
+trainIndex <- createDataPartition(data$stroke, p = 0.7, list = FALSE)
+
+train_raw <- data[trainIndex, ]
+test_raw  <- data[-trainIndex, ]
+
+prop.table(table(train_raw$stroke))
+prop.table(table(test_raw$stroke))
+```
+
+# 5. Multiple Imputation (Training Set Only)
+
+```{r imputation}
+ini  <- mice(train_raw, maxit = 0, print = FALSE)
+meth <- ini$method
+pred <- ini$predictorMatrix
+
+meth[]       <- ""
+meth["bmi"]  <- "pmm"   # only impute bmi
+pred["stroke", ] <- 0   # do not use stroke to predict imputation
+
+imp <- mice(
+  data            = train_raw,
+  m               = 10,
+  method          = meth,
+  predictorMatrix = pred,
+  seed            = 123,
+  print           = FALSE
+)
+
+imp
+```
+
+For descriptive summaries and machine-learning model comparison, we extract one completed dataset. For logistic regression, we pool estimates across all 10 imputed datasets.
+
+```{r complete-data}
+train <- complete(imp, action = 1)
+
+# Impute missing bmi in test set using training median (no leakage)
+bmi_median <- median(train$bmi, na.rm = TRUE)
+test <- test_raw %>%
+  mutate(bmi = if_else(is.na(bmi), bmi_median, bmi))
+
+colSums(is.na(train))
+colSums(is.na(test))
+```
+
+# 6. Methods
+
+We will compare 3 approaches:
+(i) Logistic regression fit across the multiply imputed datasets and pooled using Rubin's rules
+(ii) Decision tree 
+(iii) Random forest
+
+# 7. Logistic Regression
+
+Following the worksheet example, we first fit logistic regression in each imputed dataset and then pool the coefficient estimates.
+
+```{r logistic-pooled}
+fit_log_mi <- with(
+  data = imp,
+  expr = glm(
+    stroke ~ gender + age + hypertension + heart_disease + ever_married +
+      work_type + Residence_type + avg_glucose_level + bmi + smoking_status,
+    family = binomial
+  )
+)
+
+pooled_log <- pool(fit_log_mi)
+summary(pooled_log, conf.int = TRUE, exponentiate = TRUE)
+```
+
+Age (p < 0.001) and average glucose level (p < 0.001) are the two strongest predictors of stroke risk in the pooled logistic regression, both reaching statistical significance and aligning closely with established clinical knowledge — older age and elevated glucose (a marker of diabetes) are well-recognised stroke risk factors. Hypertension (p = 0.09) and heart disease (p = 0.41) trend in the expected direction but fall short of significance, most likely due to the severe class imbalance in the outcome (roughly 1 stroke per 20 non-strokes), which limits statistical power for detecting weaker associations. BMI (p = 0.75) shows essentially no independent effect once other variables are controlled for, and smoking status is non-significant across all categories (p ranging from 0.36 to 0.71), which may reflect residual confounding or insufficient power rather than a true null effect.
+
+For test-set prediction, we fit logistic regression on one completed dataset.
+
+```{r logistic}
+log_model <- glm(stroke ~ ., data = train, family = binomial)
+log_preds <- predict(log_model, newdata = test, type = "response")
+log_class <- factor(ifelse(log_preds > 0.5, 1, 0), levels = c(0, 1))
+```
+
+# 8. Tree-Based Models
+
+We extend the analysis using tree-based methods as in the worksheet.
+
+## Decision Tree (rpart)
+
+```{r tree}
+set.seed(24709799)
+tree_model <- rpart(
+  stroke ~ .,
+  data   = train,
+  method = "class",
+  cp     = 0.005,
+  parms  = list(loss = matrix(c(0, 5, 1, 0), nrow = 2))
+)
+
+rpart.plot(tree_model)
+
+tree_prob  <- predict(tree_model, newdata = test, type = "prob")[, 2]
+tree_class <- factor(ifelse(tree_prob > 0.5, 1, 0), levels = c(0, 1))
+```
+
+## Random Forest
+
+```{r rf}
+set.seed(24709799)
+rf_model <- randomForest(
+  stroke ~ .,
+  data  = train,
+  ntree = 500,
+  mtry  = floor(sqrt(ncol(train) - 1))
+)
+
+rf_preds <- predict(rf_model, newdata = test, type = "prob")[, 2]
+rf_class <- factor(ifelse(rf_preds > 0.5, 1, 0), levels = c(0, 1))
+
+varImpPlot(rf_model)
+```
+
+# 9. Model Evaluation
+
+```{r evaluation}
+confusionMatrix(log_class,  test$stroke, positive = "1")
+confusionMatrix(tree_class, test$stroke, positive = "1")
+confusionMatrix(rf_class,   test$stroke, positive = "1")
+```
+
+All three models achieve high overall accuracy (95.2%, 95.2%, and 95.0% for logistic regression, decision tree, and random forest respectively), but this figure is misleading given the strong class imbalance — a model that simply predicts "no stroke" for every patient would achieve approximately 95% accuracy by default. The more informative metrics are sensitivity and specificity. Logistic regression achieves a sensitivity of 1.4% and perfect specificity of 100%, meaning it correctly identifies almost no actual stroke cases. The decision tree and random forest both have sensitivity of 0%, meaning they fail entirely to detect any stroke in the test set. The near-zero Kappa values confirm that none of the models are performing meaningfully better than chance for the positive class. This highlights the core challenge of this dataset: severe class imbalance causes all models to default toward predicting no stroke, maximising accuracy while being clinically uninformative for identifying at-risk patients.
+
+## ROC Curves
+
+```{r roc}
+outcome <- as.numeric(as.character(test$stroke))
+
+log_roc  <- roc(outcome, log_preds)
+tree_roc <- roc(outcome, tree_prob)
+rf_roc   <- roc(outcome, rf_preds)
+
+plot(log_roc,   legacy.axes = TRUE, col = "blue",     lwd = 2, xlim = c(0, 1))
+lines(tree_roc,                     col = "red",       lwd = 2)
+lines(rf_roc,                       col = "darkgreen", lwd = 2)
+legend("bottomright",
+       legend = c("Logistic", "Tree", "Random Forest"),
+       col    = c("blue", "red", "darkgreen"),
+       lwd    = 2)
+```
+
+Despite the poor confusion matrix results, the ROC curves tell a more nuanced story. All three models produce curves that sit above the diagonal chance line, indicating some discriminative ability across varying thresholds. Logistic regression (blue) sits highest for most of the curve, followed closely by random forest (green), with the decision tree (red) performing slightly worse and more erratically. The curves converge toward the right side of the plot, where all models perform similarly. The visual pattern is consistent with the AUC values and suggests that while none of the models are reliably detecting strokes at the default 0.5 threshold, they do contain some predictive signal when threshold is varied.
+
+## AUC Values
+
+```{r auc}
+auc(log_roc)
+auc(tree_roc)
+auc(rf_roc)
+```
+
+Logistic regression achieves the highest AUC of 0.842, followed by random forest at 0.820 and decision tree at 0.796. These values indicate moderate discriminative ability — the models can rank stroke patients above non-stroke patients with reasonable but imperfect reliability. Notably, the simpler logistic regression slightly outperforms both tree-based methods, suggesting that the additional complexity of the random forest and decision tree did not translate into improved discrimination on this dataset. The relatively small differences between the three AUC values (0.046 range) indicate broadly comparable performance, and the marginal advantage of logistic regression may not be clinically meaningful.
+
+# 10. Decision Curve Analysis
+
+To evaluate the **clinical usefulness** of the models, we perform decision curve analysis (DCA), which assesses net benefit across a range of threshold probabilities.
+
+```{r dca, fig.width=8, fig.height=5.5}
+dca_data <- test %>%
+  mutate(
+    stroke    = as.numeric(as.character(stroke)),
+    log_preds = log_preds,
+    tree_prob = tree_prob,
+    rf_preds  = rf_preds
+  )
+
+dca_log <- decision_curve(
+  stroke ~ log_preds, data = dca_data,
+  fitted.risk = TRUE, thresholds = seq(0, 1, by = 0.01),
+  confidence.intervals = 0.95, study.design = "cohort"
+)
+dca_tree <- decision_curve(
+  stroke ~ tree_prob, data = dca_data,
+  fitted.risk = TRUE, thresholds = seq(0, 1, by = 0.01),
+  confidence.intervals = 0.95, study.design = "cohort"
+)
+dca_rf <- decision_curve(
+  stroke ~ rf_preds, data = dca_data,
+  fitted.risk = TRUE, thresholds = seq(0, 1, by = 0.01),
+  confidence.intervals = 0.95, study.design = "cohort"
+)
+
+plot_decision_curve(
+  list(dca_log, dca_tree, dca_rf),
+  curve.names      = c("Logistic", "Tree", "Random Forest"),
+  col              = c("blue", "red", "green"),
+  lty              = c(1, 2, 4),
+  lwd              = 2.5,
+  confidence.intervals = FALSE,
+  standardize      = FALSE,
+  xlab             = "Threshold Probability",
+  ylab             = "Net Benefit",
+  main             = "Decision Curve Analysis",
+  smooth           = TRUE,
+  legend.position  = "bottomleft"
+)
+```
+
+The three models all sit very close together across the full threshold range, meaning none clearly outperforms the others in clinical utility. All three offer positive net benefit from roughly 0–15% threshold probability, which is the clinically relevant range for stroke screening. Beyond around 20%, the curves flatten near zero, suggesting limited usefulness at higher thresholds. The logistic model appears marginally more stable than the tree, which is the most erratic. Overall the DCA suggests the models are clinically comparable, with no strong reason to prefer one over another on net benefit grounds alone.
+
+# 11. Discussion and Conclusions
+
+Overall, this analysis compares a traditional regression approach with two tree-based machine-learning methods for stroke prediction after handling missing BMI values using multiple imputation. The final conclusion should be based on the combined evidence from the confusion matrices, ROC curves, AUC values, and decision curve analysis rather than a single metric alone.
+
+If the random forest performs best, you can conclude that a more flexible nonlinear model captured additional predictive structure in the data. If logistic regression performs similarly, you can argue that the simpler and more interpretable model may be preferable because it offers comparable performance with easier clinical interpretation. If the decision tree performs worse, this would be consistent with the idea that a single tree may be too unstable or too simple for this prediction task.
+
+From a clinical perspective, decision curve analysis is especially useful because it shows whether better statistical discrimination also translates into better net benefit across realistic treatment thresholds. This strengthens the practical interpretation of the findings beyond reporting AUC alone.
+
+Important limitations should also be acknowledged:
+
+- the stroke outcome is strongly imbalanced, which can make high accuracy misleading
+- only BMI contained missing values, but the imputation model still relies on assumptions about the missing-data mechanism
+- the random forest was fitted to one completed dataset rather than pooled across all imputations
+- the results are based on internal train-test validation only, so external validation would be needed before real clinical use
+
+# 12. GitHub Repository
+
+Include your GitHub link here.
